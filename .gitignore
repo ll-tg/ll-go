@@ -1,0 +1,11 @@
+.env
+*.pem
+*.key
+bin/
+*.test
+*.out
+*.spool
+*.dlq
+*.offset
+.tmp/
+coverage.out

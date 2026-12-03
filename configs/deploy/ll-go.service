@@ -1,0 +1,22 @@
+[Unit]
+Description=ll-go Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ll-go
+Group=ll-go
+EnvironmentFile=/etc/ll-go/ll-go.env
+WorkingDirectory=/opt/ll-go
+ExecStart=/opt/ll-go/ll-go
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ll-go
+
+[Install]
+WantedBy=multi-user.target
