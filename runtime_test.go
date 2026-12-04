@@ -240,6 +240,36 @@ func TestPolicyHooksNarrowAdmissionAndACLRecords(t *testing.T) {
 	}
 }
 
+func TestAuditLogSanitizesRecordDelimiters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.tsv")
+	audit := &AuditLog{Path: path}
+	if err := audit.Record("principal\tinside\rreturn\nline", "send\twrite\rnow\n", "blocked\tallowed\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSuffix(string(data), "\n")
+	if strings.ContainsAny(line, "\r\n") {
+		t.Fatalf("audit record contains a record delimiter: %q", line)
+	}
+	fields := strings.Split(line, "\t")
+	if len(fields) != 4 {
+		t.Fatalf("audit record has %d columns, want 4: %q", len(fields), line)
+	}
+	want := []string{"principal inside return line", "send write now ", "blocked allowed  "}
+	for i := range want {
+		if fields[i+1] != want[i] {
+			t.Errorf("field %d = %q, want %q", i+1, fields[i+1], want[i])
+		}
+	}
+	entries := audit.Snapshot()
+	if len(entries) != 1 || entries[0].Principal != want[0] || entries[0].Action != want[1] || entries[0].Decision != want[2] {
+		t.Fatalf("audit snapshot = %#v", entries)
+	}
+}
+
 func TestPolicyRateDecisionEnforcesBucketCostDeterministically(t *testing.T) {
 	limiter := &requestPacer{}
 	now := time.Unix(100, 0)

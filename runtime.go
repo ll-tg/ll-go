@@ -837,7 +837,8 @@ type AuditLog struct {
 func (a *AuditLog) Record(principal, action, decision string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	e := AuditEntry{time.Now().UTC(), strings.ReplaceAll(principal, "\n", " "), strings.ReplaceAll(action, "\n", " "), strings.ReplaceAll(decision, "\n", " ")}
+	sanitize := strings.NewReplacer("\t", " ", "\r", " ", "\n", " ").Replace
+	e := AuditEntry{time.Now().UTC(), sanitize(principal), sanitize(action), sanitize(decision)}
 	a.Entries = append(a.Entries, e)
 	max := a.MaxEntries
 	if max <= 0 {
