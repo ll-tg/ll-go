@@ -321,6 +321,7 @@ type Bot struct {
 	queueMu     sync.RWMutex
 	queueClosed bool
 	running     bool
+	scheduler   *Scheduler
 	apiPacer    requestPacer
 }
 
@@ -444,7 +445,7 @@ func New(cfg Config, handler Handler) (*Bot, error) {
 		}
 		paths[abs] = name
 	}
-	b := &Bot{cfg: cfg, http: &http.Client{Timeout: 45 * time.Second}, handler: handler, queue: make(chan Update, cfg.QueueCapacity), log: log.Default()}
+	b := &Bot{cfg: cfg, http: &http.Client{Timeout: 45 * time.Second}, handler: handler, queue: make(chan Update, cfg.QueueCapacity), log: log.Default(), scheduler: &Scheduler{}}
 	var err error
 	if cfg.SpoolPath != "" {
 		b.spool, err = openSpool(cfg.SpoolPath)
@@ -740,6 +741,7 @@ func (b *Bot) Serve(ctx context.Context) error {
 	b.lifecycleMu.Unlock()
 	defer func() {
 		cancel()
+		b.Scheduler().Stop()
 		b.lifecycleMu.Lock()
 		b.stop = nil
 		b.running = false
@@ -762,6 +764,7 @@ func (b *Bot) Serve(ctx context.Context) error {
 		srv.TLSConfig = tlsCfg
 		ln = tls.NewListener(ln, tlsCfg)
 	}
+	b.Scheduler().Start(ctx)
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	for i := 0; i < min(cfg.Workers, 9); i++ {
 		b.workers.Add(1)
@@ -828,6 +831,20 @@ func (b *Bot) Serve(ctx context.Context) error {
 	b.workers.Wait()
 	workerCancel()
 	return serveErr
+}
+
+// Scheduler returns the bot's process-local interval scheduler. Register tasks
+// before calling Start or Serve; the bot starts and stops it with its lifecycle.
+func (b *Bot) Scheduler() *Scheduler {
+	if b == nil {
+		return nil
+	}
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	if b.scheduler == nil {
+		b.scheduler = &Scheduler{}
+	}
+	return b.scheduler
 }
 
 // Start is the lifecycle alias for Serve.
