@@ -55,9 +55,8 @@ non-empty text messages. The example entrypoint replies with `Hello from Go.`.
 Optional environment settings are documented in
 config.env.example.
 
-The same launcher also auto-detects canonical lazygram shortest-syntax DSL
-written directly in a single file named `main.go` or `bot.go`; no `.lz` file,
-second source file, or lazygram executable is needed. For example, a `main.go`
+The same launcher also auto-detects shortest-syntax DSL
+written directly in a single file named `main.go` or `bot.go`. For example, a `main.go`
 whose entire contents are `/start "Hello"` can be run with:
 
 ```sh
@@ -68,8 +67,7 @@ The raw DSL example is shortest-syntax-bot.go.
 Run it from the repository root with `go run ./src/launcher examples/shortest-syntax-bot.go`
 (or `ll-go examples/shortest-syntax-bot.go` after installing the launcher).
 Although the file ends in `.go`, its contents are raw shortest DSL and the
-launcher detects and parses it; it is not a Go source wrapper and does not need
-an `.lz` sidecar. Running the launcher starts the bot and requires a valid
+launcher detects and parses it; it is not a Go source wrapper. Running the launcher starts the bot and requires a valid
 `TELEGRAM_BOT_TOKEN`; parser-only verification without starting Telegram is
 available through the shortest-syntax parser tests. Because `examples/` holds
 raw DSL rather than compilable Go, the Go package suite excludes that directory:
@@ -129,4 +127,4 @@ go vet ./...
 go build ./...
 ```
 
-`lib/schema` fetches Telegram's current schema from `https://raw.githubusercontent.com/ll-tg/api/main/api.min.json` on demand. `NewShortestBot` and `ParseShortestSyntaxWithSchema` use the validated in-memory schema for shortest DSL method/route argument validation; `ParseShortestSyntax` remains an offline compatibility parser using generated metadata. `schema.Fetch` and `Bot.CallWithSchema(nil, ...)` fetch on demand. No local JSON schema/catalog or schema persistence file is used, and failures do not fall back silently. Placeholder expansion supports arbitrary nested object paths and array selectors, and documented legacy API aliases normalize at the request boundary. Native Go now includes durable worker-boundary queues with replay, bounded retries and dead-letter records, filesystem leases for polling ownership, Go policy hooks, ACL/audit logging, and safe reloadable TLS/mTLS. The sole language exception is diagnostic acceptance of shortest-syntax language-block declarations and `@language {}` spelling; foreign blocks remain rejected and never execute. Remaining gaps are full reference-daemon cluster orchestration, a generated named helper for every canonical API route, and some advanced Telegram semantic validations; use `Bot.API` for unsupported fields. Telegram request/response JSON and JSON literals in the DSL remain protocol/grammar serialization. Application data belongs in developer-owned storage.
+`NewShortestBot` and `ParseShortestSyntaxWithSchema` use the validated in-memory schema for shortest DSL method/route argument validation; `ParseShortestSyntax` remains an offline compatibility parser using generated metadata. `schema.Fetch` and `Bot.CallWithSchema(nil, ...)` fetch on demand. No local JSON schema/catalog or schema persistence file is used, and failures do not fall back silently. Placeholder expansion supports arbitrary nested object paths and array selectors, and documented legacy API aliases normalize at the request boundary. Native Go now includes durable worker-boundary queues with replay, bounded retries and dead-letter records, filesystem leases for polling ownership, Go policy hooks, ACL/audit logging, and safe reloadable TLS/mTLS. The sole language exception is diagnostic acceptance of shortest-syntax language-block declarations and `@language {}` spelling; foreign blocks remain rejected and never execute. Remaining gaps include cluster orchestration, a generated named helper for every Telegram API route, and some advanced Telegram semantic validations; use `Bot.API` for unsupported fields. Telegram request/response JSON and JSON literals in the DSL remain protocol/grammar serialization. Application data belongs in developer-owned storage.

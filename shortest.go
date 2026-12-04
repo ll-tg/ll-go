@@ -14,7 +14,7 @@ import (
 )
 
 // ShortestProgram is the parsed form of the canonical lazygram shortest DSL.
-// It is intentionally independent of any .lz file or lazygram executable.
+// It is a self-contained representation for Go callers.
 type ShortestProgram struct {
 	Routes []ShortestRoute
 	Blocks []ShortestBlock
