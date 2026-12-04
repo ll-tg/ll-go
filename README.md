@@ -68,8 +68,11 @@ Run it from the repository root with `go run ./src/launcher examples/shortest-sy
 (or `ll-go examples/shortest-syntax-bot.go` after installing the launcher).
 Although the file ends in `.go`, its contents are raw shortest DSL and the
 launcher detects and parses it; it is not a Go source wrapper. Running the launcher starts the bot and requires a valid
-`TELEGRAM_BOT_TOKEN`; parser-only verification without starting Telegram is
-available through the shortest-syntax parser tests. Because `examples/` holds
+`TELEGRAM_BOT_TOKEN`. Webhook mode also requires `TELEGRAM_WEBHOOK_SECRET`; the
+runner reads transport, spool, polling, rate, and TLS settings from the same
+`LLGO_*` environment variables documented in config.env.example. Set
+`LLGO_MODE=polling` to use long polling instead. Parser-only verification
+without starting Telegram is available through the shortest-syntax parser tests. Because `examples/` holds
 raw DSL rather than compilable Go, the Go package suite excludes that directory:
 run `go test . ./src/launcher ./lib/schema ./lib/storage`.
 

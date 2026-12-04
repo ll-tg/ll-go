@@ -322,7 +322,7 @@ func TestWebhookRateBucketRunsAfterAuthorization(t *testing.T) {
 	authorized := false
 	authorizeCalls := 0
 	bot := &Bot{
-		cfg:   Config{PolicyRateCapacity: 1},
+		cfg:   Config{PolicyRateCapacity: 1, WebhookSecret: "test-secret"},
 		queue: make(chan Update, 2),
 	}
 	bot.cfg.Hooks = PolicyHooks{
@@ -337,7 +337,9 @@ func TestWebhookRateBucketRunsAfterAuthorization(t *testing.T) {
 	request := func(id string) *httptest.ResponseRecorder {
 		recorder := httptest.NewRecorder()
 		body := strings.NewReader(`{"update_id":` + id + `}`)
-		bot.webhook(recorder, httptest.NewRequest(http.MethodPost, "/", body))
+		req := httptest.NewRequest(http.MethodPost, "/", body)
+		req.Header.Set("X-Telegram-Bot-Api-Secret-Token", "test-secret")
+		bot.webhook(recorder, req)
 		return recorder
 	}
 	if got := request("10").Code; got != http.StatusForbidden {

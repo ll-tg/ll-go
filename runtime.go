@@ -701,6 +701,9 @@ func (c *LeaseCoordinator) Release() error {
 // ErrPolicyRateLimited indicates that a rate policy or its local bucket denied admission.
 var ErrPolicyRateLimited = errors.New("policy rate rejected update")
 
+// ErrPolicyRejected indicates an explicit middleware, route, or authorization denial.
+var ErrPolicyRejected = errors.New("policy rejected update")
+
 // PolicyRateDecision is the typed result of a native policy rate hook.
 // Bucket is local to this process and a zero Cost defaults to one.
 type PolicyRateDecision struct {
@@ -725,83 +728,99 @@ func (h PolicyHooks) Apply(ctx context.Context, p []byte) ([]byte, error) {
 }
 
 func (h PolicyHooks) apply(ctx context.Context, p []byte, fallbackAdmission func(bucket string, cost int) bool) ([]byte, error) {
+	p, _, err := h.applyWithRoute(ctx, p, fallbackAdmission)
+	return p, err
+}
+
+// ApplyWithRoute applies the Go-native policies and returns the accepted
+// route label, if the route hook selected one.
+func (h PolicyHooks) ApplyWithRoute(ctx context.Context, p []byte) ([]byte, string, error) {
+	return h.applyWithRoute(ctx, p, nil)
+}
+
+func (h PolicyHooks) applyWithRoute(ctx context.Context, p []byte, fallbackAdmission func(bucket string, cost int) bool) ([]byte, string, error) {
 	var e error
+	route := ""
 	if h.Transform != nil {
 		p, e = h.Transform(ctx, p)
 		if e != nil {
-			return nil, e
+			return nil, "", e
 		}
 	}
 	if h.Middleware != nil {
 		ok, e := h.Middleware(ctx, p)
 		if e != nil {
-			return nil, e
+			return nil, "", e
 		}
 		if !ok {
-			return nil, errors.New("policy middleware rejected update")
+			return nil, "", fmt.Errorf("%w: middleware", ErrPolicyRejected)
 		}
 	}
 	if h.Route != nil {
-		_, ok, e := h.Route(ctx, p)
+		selected, ok, e := h.Route(ctx, p)
 		if e != nil {
-			return nil, e
+			return nil, "", e
 		}
 		if !ok {
-			return nil, errors.New("policy route rejected update")
+			return nil, "", fmt.Errorf("%w: route", ErrPolicyRejected)
 		}
+		if len(selected) > 256 {
+			return nil, "", errors.New("policy route label exceeds 256 bytes")
+		}
+		route = selected
 	}
 	if h.Authorize != nil {
 		ok, e := h.Authorize(ctx, "telegram", "telegram.receive", p)
 		if e != nil {
-			return nil, e
+			return nil, "", e
 		}
 		if !ok {
-			return nil, errors.New("policy authorization rejected update")
+			return nil, "", fmt.Errorf("%w: authorization", ErrPolicyRejected)
 		}
 	}
 	if h.Rate != nil {
 		ok, e := h.Rate(ctx, p)
 		if e != nil {
-			return nil, e
+			return nil, "", e
 		}
 		if !ok {
-			return nil, ErrPolicyRateLimited
+			return nil, "", ErrPolicyRateLimited
 		}
 	}
 	if h.RateDecision != nil {
 		decision, err := h.RateDecision(ctx, p)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if !decision.Allow {
-			return nil, ErrPolicyRateLimited
+			return nil, "", ErrPolicyRateLimited
 		}
 		bucket := strings.TrimSpace(decision.Bucket)
 		if bucket == "" {
 			bucket = "default"
 		}
 		if len(bucket) > 128 {
-			return nil, errors.New("policy rate bucket exceeds 128 bytes")
+			return nil, "", errors.New("policy rate bucket exceeds 128 bytes")
 		}
 		cost := decision.Cost
 		if cost == 0 {
 			cost = 1
 		}
 		if cost < 0 {
-			return nil, errors.New("policy rate cost must be positive")
+			return nil, "", errors.New("policy rate cost must be positive")
 		}
 		admit := h.AdmitRate
 		if admit == nil {
 			admit = fallbackAdmission
 		}
 		if admit == nil {
-			return nil, errors.New("policy rate limiter unavailable")
+			return nil, "", errors.New("policy rate limiter unavailable")
 		}
 		if !admit(bucket, cost) {
-			return nil, ErrPolicyRateLimited
+			return nil, "", ErrPolicyRateLimited
 		}
 	}
-	return p, nil
+	return p, route, nil
 }
 
 type AuditEntry struct {

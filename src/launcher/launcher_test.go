@@ -64,4 +64,9 @@ func TestSingleFileShortestSourceNeedsNoGoBoilerplate(t *testing.T) {
 	if !strings.Contains(string(generated), "llgo.Run(context.Background(), bot)") {
 		t.Fatal("generated DSL runner does not start the bot")
 	}
+	for _, setting := range []string{"TELEGRAM_WEBHOOK_SECRET", "LLGO_MODE", "LLGO_WEBHOOK_PATH", "LLGO_SPOOL_PATH", "LLGO_POLLING_OFFSET_PATH", "LLGO_TLS_CERT", "LLGO_MTLS"} {
+		if !strings.Contains(string(generated), setting) {
+			t.Errorf("generated DSL runner is missing environment setting %q", setting)
+		}
+	}
 }

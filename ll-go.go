@@ -4,6 +4,7 @@ package llgo
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
@@ -92,7 +93,14 @@ type Update struct {
 	InlineQuery   *InlineQuery               `json:"inline_query,omitempty"`
 	EventPayloads map[string]json.RawMessage `json:"-"`
 	raw           json.RawMessage            `json:"-"`
+	policyRoute   string
 }
+
+const internalPolicyRouteField = "_llgo_policy_route"
+
+// PolicyRoute returns the handler label selected by the configured Route
+// policy. Applications may use it to dispatch to their own named handlers.
+func (u Update) PolicyRoute() string { return u.policyRoute }
 
 func (u *Update) UnmarshalJSON(data []byte) error {
 	type plain Update
@@ -104,14 +112,21 @@ func (u *Update) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
+	var policyRoute string
+	if rawRoute := fields[internalPolicyRouteField]; len(rawRoute) > 0 {
+		if err := json.Unmarshal(rawRoute, &policyRoute); err != nil {
+			return fmt.Errorf("invalid internal policy route: %w", err)
+		}
+	}
 	events := map[string]json.RawMessage{}
 	for k, v := range fields {
-		if k != "update_id" && k != "message" && k != "callback_query" && k != "inline_query" {
+		if k != "update_id" && k != "message" && k != "callback_query" && k != "inline_query" && k != internalPolicyRouteField {
 			events[k] = v
 		}
 	}
 	*u = Update(decoded)
 	u.EventPayloads = events
+	u.policyRoute = policyRoute
 	u.raw = append(u.raw[:0], data...)
 	return nil
 }
@@ -136,13 +151,22 @@ func (u Update) MarshalJSON() ([]byte, error) {
 		}
 	}
 	for name, payload := range u.EventPayloads {
-		if name == "" || name == "update_id" || name == "message" || name == "callback_query" || name == "inline_query" {
+		if name == "" || name == "update_id" || name == "message" || name == "callback_query" || name == "inline_query" || name == internalPolicyRouteField {
 			continue
 		}
 		if !json.Valid(payload) {
 			return nil, fmt.Errorf("invalid payload for update event %q", name)
 		}
 		fields[name] = payload
+	}
+	if u.policyRoute == "" {
+		delete(fields, internalPolicyRouteField)
+	} else {
+		route, err := json.Marshal(u.policyRoute)
+		if err != nil {
+			return nil, err
+		}
+		fields[internalPolicyRouteField] = route
 	}
 	return json.Marshal(fields)
 }
@@ -299,30 +323,42 @@ func (b *Bot) Reply(ctx context.Context, u Update, text string) error {
 }
 
 type Bot struct {
-	cfg         Config
-	http        *http.Client
-	handler     Handler
-	queue       chan Update
-	spool       *spool
-	dead        *spool
-	seen        sync.Map
-	inflight    atomic.Int64
-	accepted    atomic.Uint64
-	rejected    atomic.Uint64
-	handled     atomic.Uint64
-	failed      atomic.Uint64
-	ready       atomic.Bool
-	log         *log.Logger
-	lifecycleMu sync.Mutex
-	cfgMu       sync.RWMutex
-	dedupeMu    sync.Mutex
-	workers     sync.WaitGroup
-	stop        context.CancelFunc
-	queueMu     sync.RWMutex
-	queueClosed bool
-	running     bool
-	scheduler   *Scheduler
-	apiPacer    requestPacer
+	cfg              Config
+	http             *http.Client
+	telegramAPIURL   string
+	handler          Handler
+	queue            chan Update
+	spool            *spool
+	dead             *spool
+	seen             sync.Map
+	inflight         atomic.Int64
+	accepted         atomic.Uint64
+	rejected         atomic.Uint64
+	handled          atomic.Uint64
+	failed           atomic.Uint64
+	retried          atomic.Uint64
+	deadLetters      atomic.Uint64
+	webhookAccepted  atomic.Uint64
+	webhookRejected  atomic.Uint64
+	pollingRequests  atomic.Uint64
+	pollingErrors    atomic.Uint64
+	telegramRequests atomic.Uint64
+	telegramErrors   atomic.Uint64
+	policyErrors     atomic.Uint64
+	policyRejected   atomic.Uint64
+	ready            atomic.Bool
+	started          time.Time
+	log              *log.Logger
+	lifecycleMu      sync.Mutex
+	cfgMu            sync.RWMutex
+	dedupeMu         sync.Mutex
+	workers          sync.WaitGroup
+	stop             context.CancelFunc
+	queueMu          sync.RWMutex
+	queueClosed      bool
+	running          bool
+	scheduler        *Scheduler
+	apiPacer         requestPacer
 }
 
 // requestPacer reserves evenly spaced request start slots shared by all API paths.
@@ -338,6 +374,8 @@ type policyRateBucket struct {
 }
 
 const maxPolicyRateBuckets = 4096
+
+var gracefulWorkerDrain = 10 * time.Second
 
 func (p *requestPacer) reserve(now time.Time, interval time.Duration) time.Duration {
 	p.mu.Lock()
@@ -416,6 +454,9 @@ func New(cfg Config, handler Handler) (*Bot, error) {
 	if cfg.Token == "" {
 		return nil, errors.New("telegram token is required")
 	}
+	if cfg.Mode != "webhook" && cfg.Mode != "polling" {
+		return nil, fmt.Errorf("Mode must be webhook or polling, got %q", cfg.Mode)
+	}
 	if handler == nil {
 		return nil, errors.New("handler is required")
 	}
@@ -445,7 +486,7 @@ func New(cfg Config, handler Handler) (*Bot, error) {
 		}
 		paths[abs] = name
 	}
-	b := &Bot{cfg: cfg, http: &http.Client{Timeout: 45 * time.Second}, handler: handler, queue: make(chan Update, cfg.QueueCapacity), log: log.Default(), scheduler: &Scheduler{}}
+	b := &Bot{cfg: cfg, http: &http.Client{Timeout: 45 * time.Second}, telegramAPIURL: "https://api.telegram.org", handler: handler, queue: make(chan Update, cfg.QueueCapacity), log: log.Default(), scheduler: &Scheduler{}, started: time.Now()}
 	var err error
 	if cfg.SpoolPath != "" {
 		b.spool, err = openSpool(cfg.SpoolPath)
@@ -532,7 +573,11 @@ func (b *Bot) API(ctx context.Context, method string, params any, out any) error
 func (b *Bot) doTelegram(ctx context.Context, cfg Config, method, contentType string, body []byte) ([]byte, int, string, error) {
 	const responseLimit = 8 << 20
 	for retry := 0; ; retry++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+cfg.Token+"/"+method, strings.NewReader(string(body)))
+		baseURL := b.telegramAPIURL
+		if baseURL == "" {
+			baseURL = "https://api.telegram.org"
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/bot"+cfg.Token+"/"+method, strings.NewReader(string(body)))
 		if err != nil {
 			return nil, 0, "", err
 		}
@@ -540,26 +585,35 @@ func (b *Bot) doTelegram(ctx context.Context, cfg Config, method, contentType st
 		if err := b.waitForAPIRequest(ctx); err != nil {
 			return nil, 0, "", err
 		}
+		b.telegramRequests.Add(1)
 		resp, err := b.http.Do(req)
 		if err != nil {
+			b.telegramErrors.Add(1)
 			return nil, 0, "", redactToken(err, cfg.Token)
 		}
 		responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
 		statusCode, status := resp.StatusCode, resp.Status
 		closeErr := resp.Body.Close()
 		if readErr != nil {
+			b.telegramErrors.Add(1)
 			return nil, statusCode, status, readErr
 		}
 		if len(responseBody) > responseLimit {
+			b.telegramErrors.Add(1)
 			return nil, statusCode, status, errors.New("telegram response exceeds 8 MiB limit")
 		}
 		if closeErr != nil {
+			b.telegramErrors.Add(1)
 			return nil, statusCode, status, closeErr
 		}
 		var envelope apiEnvelope
 		is429 := statusCode == http.StatusTooManyRequests
-		if json.Unmarshal(responseBody, &envelope) == nil && envelope.ErrorCode == http.StatusTooManyRequests {
+		decodeErr := json.Unmarshal(responseBody, &envelope)
+		if decodeErr == nil && envelope.ErrorCode == http.StatusTooManyRequests {
 			is429 = true
+		}
+		if statusCode >= 400 || decodeErr != nil || (decodeErr == nil && !envelope.OK) {
+			b.telegramErrors.Add(1)
 		}
 		if !is429 || retry >= cfg.Telegram429MaxRetries {
 			return responseBody, statusCode, status, nil
@@ -685,8 +739,11 @@ func (b *Bot) worker(ctx context.Context) {
 			b.inflight.Add(-1)
 			if err != nil {
 				b.failed.Add(1)
-				if b.dead != nil && b.dead.append(u) == nil && b.spool != nil {
-					_ = b.spool.remove(u.UpdateID)
+				if b.dead != nil && b.dead.append(u) == nil {
+					b.deadLetters.Add(1)
+					if b.spool != nil {
+						_ = b.spool.remove(u.UpdateID)
+					}
 				}
 			} else {
 				b.handled.Add(1)
@@ -706,6 +763,7 @@ func (b *Bot) handle(ctx context.Context, u Update) error {
 		if n >= b.cfg.MaxRetries {
 			return err
 		}
+		b.retried.Add(1)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -802,7 +860,11 @@ func (b *Bot) Serve(ctx context.Context) error {
 	if cfg.OnStart != nil {
 		cfg.OnStart()
 	}
-	b.ready.Store(true)
+	if cfg.Mode == "polling" {
+		b.ready.Store(false)
+	} else {
+		b.ready.Store(true)
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		if e := srv.Serve(ln); e != http.ErrServerClosed {
@@ -828,7 +890,26 @@ func (b *Bot) Serve(ctx context.Context) error {
 		<-pollDone
 	}
 	b.closeQueue()
-	b.workers.Wait()
+	workersDone := make(chan struct{})
+	go func() {
+		b.workers.Wait()
+		close(workersDone)
+	}()
+	shutdownTimer := time.NewTimer(gracefulWorkerDrain)
+	select {
+	case <-workersDone:
+		if !shutdownTimer.Stop() {
+			select {
+			case <-shutdownTimer.C:
+			default:
+			}
+		}
+	case <-shutdownTimer.C:
+		// Give cooperative handlers a cancellation signal if they exceed the
+		// graceful-drain window. The queue spool retains unfinished updates.
+		workerCancel()
+		<-workersDone
+	}
 	workerCancel()
 	return serveErr
 }
@@ -864,8 +945,16 @@ func (b *Bot) Stop() error {
 // Reload applies runtime-safe configuration fields. Listener and queue topology
 // remain fixed until the next Start call.
 func (b *Bot) Reload(cfg Config) error {
-	cfg.defaults()
 	b.lifecycleMu.Lock()
+	current := b.config()
+	if cfg.Mode == "" {
+		cfg.Mode = current.Mode
+	}
+	cfg.defaults()
+	if b.running && cfg.Mode != current.Mode {
+		b.lifecycleMu.Unlock()
+		return errors.New("cannot change webhook/polling mode while the bot is running")
+	}
 	b.cfgMu.Lock()
 	b.cfg.Token = cfg.Token
 	b.cfg.WebhookSecret = cfg.WebhookSecret
@@ -916,12 +1005,24 @@ func (b *Bot) routes() http.Handler {
 	return mux
 }
 func (b *Bot) webhook(w http.ResponseWriter, r *http.Request) {
+	accepted := false
+	defer func() {
+		if accepted {
+			b.webhookAccepted.Add(1)
+		} else {
+			b.webhookRejected.Add(1)
+		}
+	}()
 	if r.Method != "POST" {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
 	cfg := b.config()
-	if secret := cfg.WebhookSecret; secret != "" && r.Header.Get("X-Telegram-Bot-Api-Secret-Token") != secret {
+	if cfg.WebhookSecret == "" {
+		http.Error(w, "webhook secret is not configured", http.StatusInternalServerError)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), []byte(cfg.WebhookSecret)) != 1 {
 		http.Error(w, "forbidden", 403)
 		return
 	}
@@ -937,6 +1038,13 @@ func (b *Bot) webhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid update", 400)
 		return
 	}
+	var original struct {
+		UpdateID int64 `json:"update_id"`
+	}
+	if err := json.Unmarshal(raw, &original); err != nil || original.UpdateID <= 0 {
+		http.Error(w, "invalid update_id", http.StatusBadRequest)
+		return
+	}
 	var u Update
 	capacity := cfg.PolicyRateCapacity
 	if capacity <= 0 {
@@ -945,30 +1053,75 @@ func (b *Bot) webhook(w http.ResponseWriter, r *http.Request) {
 	admit := func(bucket string, cost int) bool {
 		return b.apiPacer.allowBucketAt(bucket, cost, capacity, time.Now())
 	}
-	if transformed, err := cfg.Hooks.apply(r.Context(), raw, admit); err != nil {
+	transformed, policyRoute, policyErr := cfg.Hooks.applyWithRoute(r.Context(), raw, admit)
+	if policyErr != nil {
+		if errors.Is(policyErr, ErrPolicyRejected) || errors.Is(policyErr, ErrPolicyRateLimited) {
+			b.policyRejected.Add(1)
+		} else {
+			b.policyErrors.Add(1)
+		}
 		status := http.StatusForbidden
-		if errors.Is(err, ErrPolicyRateLimited) {
+		if errors.Is(policyErr, ErrPolicyRateLimited) {
 			status = http.StatusTooManyRequests
 		}
 		http.Error(w, "policy rejected update", status)
 		return
-	} else {
-		raw = transformed
 	}
-	if err := json.Unmarshal(raw, &u); err != nil {
+	if err := json.Unmarshal(transformed, &u); err != nil {
+		b.policyErrors.Add(1)
 		http.Error(w, "invalid update", 400)
 		return
 	}
+	if u.UpdateID != original.UpdateID {
+		b.policyErrors.Add(1)
+		http.Error(w, "policy transform changed update_id", http.StatusBadRequest)
+		return
+	}
+	u.policyRoute = policyRoute
 	if err := b.enqueue(u); err != nil {
 		http.Error(w, "queue full", 503)
 		return
 	}
+	accepted = true
 	w.WriteHeader(202)
 }
 func (b *Bot) metrics(w http.ResponseWriter, _ *http.Request) {
-	fmt.Fprintf(w, "# TYPE llgo_queue_depth gauge\nllgo_queue_depth %d\nllgo_inflight %d\nllgo_updates_accepted_total %d\nllgo_updates_rejected_total %d\nllgo_updates_handled_total %d\nllgo_updates_failed_total %d\n", len(b.queue), b.inflight.Load(), b.accepted.Load(), b.rejected.Load(), b.handled.Load(), b.failed.Load())
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	cfg := b.config()
+	spoolBytes, durable := int64(0), 0
+	if cfg.SpoolPath != "" {
+		durable = 1
+		if info, err := os.Stat(cfg.SpoolPath); err == nil {
+			spoolBytes = info.Size()
+		}
+	}
+	uptime := 0.0
+	if !b.started.IsZero() {
+		uptime = time.Since(b.started).Seconds()
+	}
+	fmt.Fprintf(w, "# TYPE llgo_queue_depth gauge\nllgo_queue_depth %d\n# TYPE llgo_queue_inflight gauge\nllgo_queue_inflight %d\n# TYPE llgo_queue_spool_bytes gauge\nllgo_queue_spool_bytes %d\n# TYPE llgo_queue_durable gauge\nllgo_queue_durable %d\n", len(b.queue), b.inflight.Load(), spoolBytes, durable)
+	write := func(name string, value uint64) {
+		fmt.Fprintf(w, "# TYPE llgo_%s counter\nllgo_%s %d\n", name, name, value)
+	}
+	write("queue_enqueued_total", b.accepted.Load())
+	write("queue_rejected_total", b.rejected.Load())
+	write("queue_processed_total", b.handled.Load())
+	write("queue_failed_total", b.failed.Load())
+	write("queue_retried_total", b.retried.Load())
+	write("dead_letters_total", b.deadLetters.Load())
+	write("webhook_accepted_total", b.webhookAccepted.Load())
+	write("webhook_rejected_total", b.webhookRejected.Load())
+	write("polling_requests_total", b.pollingRequests.Load())
+	write("polling_errors_total", b.pollingErrors.Load())
+	write("telegram_requests_total", b.telegramRequests.Load())
+	write("telegram_errors_total", b.telegramErrors.Load())
+	write("policy_errors_total", b.policyErrors.Load())
+	write("policy_rejected_total", b.policyRejected.Load())
+	fmt.Fprintf(w, "# TYPE llgo_uptime_seconds gauge\nllgo_uptime_seconds %.3f\n", uptime)
 }
 func (b *Bot) poll(ctx context.Context) {
+	b.ready.Store(false)
+	defer b.ready.Store(false)
 	cfg := b.config()
 	var lease *LeaseCoordinator
 	if cfg.PollingLeasePath != "" {
@@ -1001,6 +1154,7 @@ func (b *Bot) poll(ctx context.Context) {
 				continue
 			}
 			if !acquired {
+				b.ready.Store(false)
 				if !waitPollRetry(ctx, time.Second) {
 					return
 				}
@@ -1009,9 +1163,11 @@ func (b *Bot) poll(ctx context.Context) {
 		}
 		var updates []Update
 		requestCtx, leaseLost, stopRenewal := startPollingLeaseRenewal(ctx, lease)
+		b.pollingRequests.Add(1)
 		err := b.API(requestCtx, "getUpdates", map[string]any{"offset": offset, "limit": cfg.PollingLimit, "timeout": cfg.PollingTimeout}, &updates)
 		if leaseLost() {
 			stopRenewal()
+			b.ready.Store(false)
 			b.log.Printf("polling lease lost during getUpdates")
 			if !waitPollRetry(ctx, time.Second) {
 				return
@@ -1019,7 +1175,9 @@ func (b *Bot) poll(ctx context.Context) {
 			continue
 		}
 		if err != nil {
+			b.pollingErrors.Add(1)
 			stopRenewal()
+			b.ready.Store(false)
 			if ctx.Err() != nil {
 				return
 			}
@@ -1033,12 +1191,69 @@ func (b *Bot) poll(ctx context.Context) {
 			}
 			continue
 		}
+		b.ready.Store(true)
 		for _, u := range updates {
 			if leaseLost() {
 				break
 			}
+			u.policyRoute = ""
+			if u.UpdateID <= 0 {
+				continue
+			}
+			if cfg.Hooks.Transform != nil || cfg.Hooks.Middleware != nil || cfg.Hooks.Route != nil || cfg.Hooks.Authorize != nil || cfg.Hooks.Rate != nil || cfg.Hooks.RateDecision != nil {
+				originalID := u.UpdateID
+				payload, marshalErr := json.Marshal(u)
+				policyCtx, policyCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+				capacity := cfg.PolicyRateCapacity
+				if capacity <= 0 {
+					capacity = 30
+				}
+				admit := func(bucket string, cost int) bool {
+					return b.apiPacer.allowBucketAt(bucket, cost, capacity, time.Now())
+				}
+				var transformed []byte
+				var policyRoute string
+				var policyErr error
+				if marshalErr != nil {
+					policyErr = marshalErr
+				} else {
+					transformed, policyRoute, policyErr = cfg.Hooks.applyWithRoute(policyCtx, payload, admit)
+				}
+				policyCancel()
+				var policyUpdate Update
+				if policyErr == nil {
+					policyErr = json.Unmarshal(transformed, &policyUpdate)
+					if policyErr == nil && policyUpdate.UpdateID != originalID {
+						policyErr = errors.New("policy transform changed update_id")
+					}
+				}
+				if policyErr != nil {
+					if errors.Is(policyErr, ErrPolicyRejected) || errors.Is(policyErr, ErrPolicyRateLimited) {
+						b.policyRejected.Add(1)
+					} else {
+						b.policyErrors.Add(1)
+					}
+					b.log.Printf("poll update %d denied by policy: %v", originalID, policyErr)
+					// A rejected update is deliberately dropped, so checkpoint its
+					// original Telegram ID just like the reference poller does.
+					next := originalID + 1
+					if cfg.PollingOffsetPath != "" {
+						if err := persistOffset(cfg.PollingOffsetPath, next); err != nil {
+							b.log.Printf("persist polling offset after policy denial: %v", err)
+							b.ready.Store(false)
+							stopRenewal()
+							return
+						}
+					}
+					offset = next
+					continue
+				}
+				u = policyUpdate
+				u.policyRoute = policyRoute
+			}
 			if err := b.enqueue(u); err != nil {
 				b.log.Printf("poll update %d rejected: %v", u.UpdateID, err)
+				b.ready.Store(false)
 				stopRenewal()
 				return
 			}
@@ -1049,6 +1264,7 @@ func (b *Bot) poll(ctx context.Context) {
 			if cfg.PollingOffsetPath != "" {
 				if err := persistOffset(cfg.PollingOffsetPath, next); err != nil {
 					b.log.Printf("persist polling offset: %v", err)
+					b.ready.Store(false)
 					stopRenewal()
 					return
 				}
@@ -1058,6 +1274,7 @@ func (b *Bot) poll(ctx context.Context) {
 		lost := leaseLost()
 		stopRenewal()
 		if lost {
+			b.ready.Store(false)
 			b.log.Printf("polling lease lost while handling getUpdates response")
 			if !waitPollRetry(ctx, time.Second) {
 				return

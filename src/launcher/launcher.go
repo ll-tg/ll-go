@@ -365,11 +365,41 @@ import (
  "context"
  "fmt"
  "os"
+ "strconv"
+ "time"
  llgo "github.com/ll-tg/ll-go"
 )
 const shortestSource = ` + strconv.Quote(string(source)) + `
+func envInt(key string, fallback int) int {
+ value := os.Getenv(key); if value == "" { return fallback }
+	 n, err := strconv.Atoi(value); if err != nil { fmt.Fprintf(os.Stderr, "invalid %s: %v\n", key, err); return fallback }; return n
+}
+func envBool(key string) bool {
+ value := os.Getenv(key); if value == "" { return false }
+	 b, err := strconv.ParseBool(value); if err != nil { fmt.Fprintf(os.Stderr, "invalid %s: %v\n", key, err); return false }; return b
+}
+func envDuration(key string) time.Duration {
+ value := os.Getenv(key); if value == "" { return 0 }
+	 d, err := time.ParseDuration(value); if err != nil { fmt.Fprintf(os.Stderr, "invalid %s: %v\n", key, err); return 0 }; return d
+}
 func main() {
- bot, err := llgo.NewShortestBot(llgo.Config{Token: os.Getenv("TELEGRAM_BOT_TOKEN"), FileRoot: os.Getenv("LLGO_FILE_ROOT")}, shortestSource, ` + grantArgs.String() + `)
+ cfg := llgo.Config{
+  Token: os.Getenv("TELEGRAM_BOT_TOKEN"), WebhookSecret: os.Getenv("TELEGRAM_WEBHOOK_SECRET"),
+  Listen: os.Getenv("LLGO_LISTEN"), WebhookPath: os.Getenv("LLGO_WEBHOOK_PATH"), Mode: os.Getenv("LLGO_MODE"),
+  FileRoot: os.Getenv("LLGO_FILE_ROOT"), Workers: envInt("LLGO_WORKERS", 9),
+  QueueCapacity: envInt("LLGO_QUEUE_CAPACITY", 1024), MaxRetries: envInt("LLGO_MAX_RETRIES", 5),
+  SpoolPath: os.Getenv("LLGO_SPOOL_PATH"), DeadLetterPath: os.Getenv("LLGO_DEAD_LETTER_PATH"),
+  PollingOffsetPath: os.Getenv("LLGO_POLLING_OFFSET_PATH"), MetricsPath: os.Getenv("LLGO_METRICS_PATH"),
+  PollingNodeID: os.Getenv("LLGO_POLLING_NODE_ID"), PollingLeasePath: os.Getenv("LLGO_POLLING_LEASE_PATH"),
+  PollingLeaseTTL: envDuration("LLGO_POLLING_LEASE_TTL"), PollingLimit: envInt("LLGO_POLLING_LIMIT", 100),
+  PollingTimeout: envInt("LLGO_POLLING_TIMEOUT", 25),
+  TelegramRequestsPerSecond: envInt("LLGO_TELEGRAM_REQUESTS_PER_SECOND", 30),
+  Telegram429MaxRetries: envInt("LLGO_TELEGRAM_429_MAX_RETRIES", 3),
+  PolicyRateCapacity: envInt("LLGO_POLICY_RATE_CAPACITY", 30),
+  TLSCert: os.Getenv("LLGO_TLS_CERT"), TLSKey: os.Getenv("LLGO_TLS_KEY"), TLSCA: os.Getenv("LLGO_TLS_CA"),
+  MTLS: envBool("LLGO_MTLS"),
+ }
+ bot, err := llgo.NewShortestBot(cfg, shortestSource, ` + grantArgs.String() + `)
  if err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(2) }
  defer bot.Close()
  if err := llgo.Run(context.Background(), bot); err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
