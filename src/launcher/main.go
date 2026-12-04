@@ -20,6 +20,30 @@ func envBool(key string, fallback bool) bool {
 	return fallback
 }
 
+func envDurationStrict(key string) time.Duration {
+	value := os.Getenv(key)
+	if value == "" {
+		return 0
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return -1
+	}
+	return duration
+}
+
+func envIntStrict(key string) int {
+	value := os.Getenv(key)
+	if value == "" {
+		return 0
+	}
+	number, err := strconv.Atoi(value)
+	if err != nil {
+		return -1
+	}
+	return number
+}
+
 func BuildBot() (*llgo.Bot, error) {
 	cfg := llgo.Config{
 		Token:                 os.Getenv("TELEGRAM_BOT_TOKEN"),
@@ -38,6 +62,8 @@ func BuildBot() (*llgo.Bot, error) {
 		Workers:               envInt("LLGO_WORKERS", 9),
 		QueueCapacity:         envInt("LLGO_QUEUE_CAPACITY", 1024),
 		MaxRetries:            envInt("LLGO_MAX_RETRIES", 5),
+		WebhookDedupeCapacity: envIntStrict("LLGO_WEBHOOK_DEDUPE_CAPACITY"),
+		WebhookDedupeTTL:      envDurationStrict("LLGO_WEBHOOK_DEDUPE_TTL"),
 		Telegram429MaxRetries: envInt("LLGO_TELEGRAM_429_MAX_RETRIES", 3),
 		PollingLimit:          envInt("LLGO_POLLING_LIMIT", 100),
 		PollingTimeout:        envInt("LLGO_POLLING_TIMEOUT", 25),

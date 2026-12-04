@@ -44,6 +44,7 @@ var supportedImports = map[string]string{
 	"fmt":     "fmt",
 	"os":      "os",
 	"strconv": "strconv",
+	"time":    "time",
 	"llgo":    runtimeImport,
 }
 
@@ -382,13 +383,22 @@ func envDuration(key string) time.Duration {
  value := os.Getenv(key); if value == "" { return 0 }
 	 d, err := time.ParseDuration(value); if err != nil { fmt.Fprintf(os.Stderr, "invalid %s: %v\n", key, err); return 0 }; return d
 }
+func envDedupeDuration(key string) time.Duration {
+ value := os.Getenv(key); if value == "" { return 0 }
+ d, err := time.ParseDuration(value); if err != nil { fmt.Fprintf(os.Stderr, "invalid %s: %v\n", key, err); return -1 }; return d
+}
+func envDedupeCapacity(key string) int {
+ value := os.Getenv(key); if value == "" { return 0 }
+ n, err := strconv.Atoi(value); if err != nil { fmt.Fprintf(os.Stderr, "invalid %s: %v\n", key, err); return -1 }; return n
+}
 func main() {
  cfg := llgo.Config{
   Token: os.Getenv("TELEGRAM_BOT_TOKEN"), WebhookSecret: os.Getenv("TELEGRAM_WEBHOOK_SECRET"),
   Listen: os.Getenv("LLGO_LISTEN"), WebhookPath: os.Getenv("LLGO_WEBHOOK_PATH"), Mode: os.Getenv("LLGO_MODE"),
   FileRoot: os.Getenv("LLGO_FILE_ROOT"), Workers: envInt("LLGO_WORKERS", 9),
-  QueueCapacity: envInt("LLGO_QUEUE_CAPACITY", 1024), MaxRetries: envInt("LLGO_MAX_RETRIES", 5),
-  SpoolPath: os.Getenv("LLGO_SPOOL_PATH"), DeadLetterPath: os.Getenv("LLGO_DEAD_LETTER_PATH"),
+	  QueueCapacity: envInt("LLGO_QUEUE_CAPACITY", 1024), MaxRetries: envInt("LLGO_MAX_RETRIES", 5),
+	  WebhookDedupeCapacity: envDedupeCapacity("LLGO_WEBHOOK_DEDUPE_CAPACITY"), WebhookDedupeTTL: envDedupeDuration("LLGO_WEBHOOK_DEDUPE_TTL"),
+	  SpoolPath: os.Getenv("LLGO_SPOOL_PATH"), DeadLetterPath: os.Getenv("LLGO_DEAD_LETTER_PATH"),
   PollingOffsetPath: os.Getenv("LLGO_POLLING_OFFSET_PATH"), MetricsPath: os.Getenv("LLGO_METRICS_PATH"),
   PollingNodeID: os.Getenv("LLGO_POLLING_NODE_ID"), PollingLeasePath: os.Getenv("LLGO_POLLING_LEASE_PATH"),
   PollingLeaseTTL: envDuration("LLGO_POLLING_LEASE_TTL"), PollingLimit: envInt("LLGO_POLLING_LIMIT", 100),

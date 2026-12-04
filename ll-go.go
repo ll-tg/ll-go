@@ -3,6 +3,7 @@ package llgo
 
 import (
 	"bufio"
+	"container/heap"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -31,6 +32,8 @@ type Config struct {
 	Token, Listen, WebhookPath, WebhookSecret, Mode           string
 	FileRoot                                                  string
 	Workers, QueueCapacity, MaxRetries                        int
+	WebhookDedupeCapacity                                     int
+	WebhookDedupeTTL                                          time.Duration
 	SpoolPath, DeadLetterPath, PollingOffsetPath, MetricsPath string
 	PollingNodeID, PollingLeasePath                           string
 	PollingLeaseTTL                                           time.Duration
@@ -81,9 +84,32 @@ func (c *Config) defaults() {
 	if c.PolicyRateCapacity <= 0 {
 		c.PolicyRateCapacity = 30
 	}
+	if c.WebhookDedupeCapacity == 0 {
+		c.WebhookDedupeCapacity = defaultWebhookDedupeCapacity
+	}
+	if c.WebhookDedupeTTL == 0 {
+		c.WebhookDedupeTTL = defaultWebhookDedupeTTL
+	}
 	if c.MetricsPath == "" {
 		c.MetricsPath = "/metrics"
 	}
+}
+
+const (
+	defaultWebhookDedupeCapacity = 100000
+	maxWebhookDedupeCapacity     = 1000000
+	defaultWebhookDedupeTTL      = 10 * time.Minute
+	maxWebhookDedupeTTL          = 365 * 24 * time.Hour
+)
+
+func validateWebhookDedupeConfig(cfg Config) error {
+	if cfg.WebhookDedupeCapacity < 0 || cfg.WebhookDedupeCapacity > maxWebhookDedupeCapacity {
+		return fmt.Errorf("WebhookDedupeCapacity must be 0 (default) or between 1 and %d", maxWebhookDedupeCapacity)
+	}
+	if cfg.WebhookDedupeTTL < 0 || cfg.WebhookDedupeTTL > maxWebhookDedupeTTL {
+		return fmt.Errorf("WebhookDedupeTTL must be 0 (default) or between 1ns and %s", maxWebhookDedupeTTL)
+	}
+	return nil
 }
 
 type Update struct {
@@ -323,42 +349,68 @@ func (b *Bot) Reply(ctx context.Context, u Update, text string) error {
 }
 
 type Bot struct {
-	cfg              Config
-	http             *http.Client
-	telegramAPIURL   string
-	handler          Handler
-	queue            chan Update
-	spool            *spool
-	dead             *spool
-	seen             sync.Map
-	inflight         atomic.Int64
-	accepted         atomic.Uint64
-	rejected         atomic.Uint64
-	handled          atomic.Uint64
-	failed           atomic.Uint64
-	retried          atomic.Uint64
-	deadLetters      atomic.Uint64
-	webhookAccepted  atomic.Uint64
-	webhookRejected  atomic.Uint64
-	pollingRequests  atomic.Uint64
-	pollingErrors    atomic.Uint64
-	telegramRequests atomic.Uint64
-	telegramErrors   atomic.Uint64
-	policyErrors     atomic.Uint64
-	policyRejected   atomic.Uint64
-	ready            atomic.Bool
-	started          time.Time
-	log              *log.Logger
-	lifecycleMu      sync.Mutex
-	cfgMu            sync.RWMutex
-	dedupeMu         sync.Mutex
-	workers          sync.WaitGroup
-	stop             context.CancelFunc
-	queueMu          sync.RWMutex
-	queueClosed      bool
-	running          bool
-	scheduler        *Scheduler
-	apiPacer         requestPacer
+	cfg                      Config
+	http                     *http.Client
+	telegramAPIURL           string
+	handler                  Handler
+	queue                    chan Update
+	spool                    *spool
+	dead                     *spool
+	dedupe                   map[int64]dedupeRecord
+	dedupeExpiry             dedupeExpiryHeap
+	inflight                 atomic.Int64
+	accepted                 atomic.Uint64
+	rejected                 atomic.Uint64
+	handled                  atomic.Uint64
+	failed                   atomic.Uint64
+	retried                  atomic.Uint64
+	deadLetters              atomic.Uint64
+	webhookAccepted          atomic.Uint64
+	webhookRejected          atomic.Uint64
+	dedupeEvictions          atomic.Uint64
+	dedupeCapacityRejections atomic.Uint64
+	pollingRequests          atomic.Uint64
+	pollingErrors            atomic.Uint64
+	telegramRequests         atomic.Uint64
+	telegramErrors           atomic.Uint64
+	policyErrors             atomic.Uint64
+	policyRejected           atomic.Uint64
+	ready                    atomic.Bool
+	started                  time.Time
+	log                      *log.Logger
+	lifecycleMu              sync.Mutex
+	cfgMu                    sync.RWMutex
+	dedupeMu                 sync.Mutex
+	workers                  sync.WaitGroup
+	stop                     context.CancelFunc
+	queueMu                  sync.RWMutex
+	queueClosed              bool
+	running                  bool
+	scheduler                *Scheduler
+	apiPacer                 requestPacer
+}
+
+type dedupeRecord struct {
+	active    bool
+	expiresAt time.Time
+}
+
+type dedupeExpiry struct {
+	updateID  int64
+	expiresAt time.Time
+}
+
+type dedupeExpiryHeap []dedupeExpiry
+
+func (h dedupeExpiryHeap) Len() int           { return len(h) }
+func (h dedupeExpiryHeap) Less(i, j int) bool { return h[i].expiresAt.Before(h[j].expiresAt) }
+func (h dedupeExpiryHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *dedupeExpiryHeap) Push(value any)    { *h = append(*h, value.(dedupeExpiry)) }
+func (h *dedupeExpiryHeap) Pop() any {
+	old := *h
+	last := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return last
 }
 
 // requestPacer reserves evenly spaced request start slots shared by all API paths.
@@ -450,6 +502,9 @@ func (b *Bot) waitForAPIRequest(ctx context.Context) error {
 }
 
 func New(cfg Config, handler Handler) (*Bot, error) {
+	if err := validateWebhookDedupeConfig(cfg); err != nil {
+		return nil, err
+	}
 	cfg.defaults()
 	if cfg.Token == "" {
 		return nil, errors.New("telegram token is required")
@@ -486,7 +541,7 @@ func New(cfg Config, handler Handler) (*Bot, error) {
 		}
 		paths[abs] = name
 	}
-	b := &Bot{cfg: cfg, http: &http.Client{Timeout: 45 * time.Second}, telegramAPIURL: "https://api.telegram.org", handler: handler, queue: make(chan Update, cfg.QueueCapacity), log: log.Default(), scheduler: &Scheduler{}, started: time.Now()}
+	b := &Bot{cfg: cfg, http: &http.Client{Timeout: 45 * time.Second}, telegramAPIURL: "https://api.telegram.org", handler: handler, queue: make(chan Update, cfg.QueueCapacity), dedupe: make(map[int64]dedupeRecord), log: log.Default(), scheduler: &Scheduler{}, started: time.Now()}
 	var err error
 	if cfg.SpoolPath != "" {
 		b.spool, err = openSpool(cfg.SpoolPath)
@@ -689,34 +744,77 @@ func canonicalMethod(method string) string {
 func (b *Bot) SendMessage(ctx context.Context, chatID int64, text string) error {
 	return b.API(ctx, "send_message", map[string]any{"chat_id": chatID, "text": text}, nil)
 }
-func (b *Bot) enqueue(u Update) error {
+func (b *Bot) enqueue(u Update) error { return b.enqueueUpdate(u, true) }
+
+func (b *Bot) enqueueReplay(u Update) error { return b.enqueueUpdate(u, false) }
+
+func (b *Bot) enqueueUpdate(u Update, persist bool) error {
 	b.queueMu.RLock()
 	defer b.queueMu.RUnlock()
 	if b.queueClosed {
 		return errors.New("update queue is closed")
 	}
+	cfg := b.config()
+	if cfg.WebhookDedupeCapacity <= 0 {
+		cfg.WebhookDedupeCapacity = defaultWebhookDedupeCapacity
+	}
 	b.dedupeMu.Lock()
 	defer b.dedupeMu.Unlock()
-	if _, loaded := b.seen.Load(u.UpdateID); loaded {
+	if b.dedupe == nil {
+		b.dedupe = make(map[int64]dedupeRecord)
+	}
+	b.pruneDedupeLocked(time.Now())
+	if _, exists := b.dedupe[u.UpdateID]; exists {
 		return nil
 	}
-	if b.spool != nil {
+	if len(b.dedupe) >= cfg.WebhookDedupeCapacity {
+		b.dedupeCapacityRejections.Add(1)
+		return errors.New("update deduplication capacity exceeded")
+	}
+	if persist && b.spool != nil {
 		if err := b.spool.append(u); err != nil {
 			return err
 		}
 	}
 	select {
 	case b.queue <- u:
-		b.seen.Store(u.UpdateID, struct{}{})
+		b.dedupe[u.UpdateID] = dedupeRecord{active: true}
 		b.accepted.Add(1)
 		return nil
 	default:
-		if b.spool != nil {
+		if persist && b.spool != nil {
 			_ = b.spool.remove(u.UpdateID)
 		}
 		b.rejected.Add(1)
 		return errors.New("queue capacity exceeded")
 	}
+}
+
+func (b *Bot) pruneDedupeLocked(now time.Time) {
+	for len(b.dedupeExpiry) > 0 && !b.dedupeExpiry[0].expiresAt.After(now) {
+		expired := heap.Pop(&b.dedupeExpiry).(dedupeExpiry)
+		if record, ok := b.dedupe[expired.updateID]; ok && !record.active && record.expiresAt.Equal(expired.expiresAt) {
+			delete(b.dedupe, expired.updateID)
+			b.dedupeEvictions.Add(1)
+		}
+	}
+}
+
+func (b *Bot) finishDedupe(updateID int64) {
+	b.dedupeMu.Lock()
+	defer b.dedupeMu.Unlock()
+	record, ok := b.dedupe[updateID]
+	if !ok || !record.active {
+		return
+	}
+	ttl := b.config().WebhookDedupeTTL
+	if ttl <= 0 {
+		ttl = defaultWebhookDedupeTTL
+	}
+	record.active = false
+	record.expiresAt = time.Now().Add(ttl)
+	b.dedupe[updateID] = record
+	heap.Push(&b.dedupeExpiry, dedupeExpiry{updateID: updateID, expiresAt: record.expiresAt})
 }
 func (b *Bot) closeQueue() {
 	b.queueMu.Lock()
@@ -751,6 +849,7 @@ func (b *Bot) worker(ctx context.Context) {
 					_ = b.spool.remove(u.UpdateID)
 				}
 			}
+			b.finishDedupe(u.UpdateID)
 		}
 	}
 }
@@ -791,7 +890,8 @@ func (b *Bot) Serve(ctx context.Context) error {
 		b.queue = make(chan Update, b.config().QueueCapacity)
 		b.queueClosed = false
 		b.dedupeMu.Lock()
-		b.seen = sync.Map{}
+		b.dedupe = make(map[int64]dedupeRecord)
+		b.dedupeExpiry = nil
 		b.dedupeMu.Unlock()
 	}
 	b.queueMu.Unlock()
@@ -830,16 +930,10 @@ func (b *Bot) Serve(ctx context.Context) error {
 	}
 	if b.spool != nil {
 		if replayErr := Replay(cfg.SpoolPath, func(u Update) error {
-			if _, loaded := b.seen.LoadOrStore(u.UpdateID, struct{}{}); loaded {
-				return nil
+			if err := b.enqueueReplay(u); err != nil {
+				return fmt.Errorf("replay enqueue update %d: %w", u.UpdateID, err)
 			}
-			select {
-			case b.queue <- u:
-				b.accepted.Add(1)
-				return nil
-			default:
-				return errors.New("queue capacity exceeded during spool replay")
-			}
+			return nil
 		}); replayErr != nil {
 			cancel()
 			workerCancel()
@@ -950,6 +1044,10 @@ func (b *Bot) Reload(cfg Config) error {
 	if cfg.Mode == "" {
 		cfg.Mode = current.Mode
 	}
+	if err := validateWebhookDedupeConfig(cfg); err != nil {
+		b.lifecycleMu.Unlock()
+		return err
+	}
 	cfg.defaults()
 	if b.running && cfg.Mode != current.Mode {
 		b.lifecycleMu.Unlock()
@@ -964,6 +1062,8 @@ func (b *Bot) Reload(cfg Config) error {
 	b.cfg.TelegramRequestsPerSecond = cfg.TelegramRequestsPerSecond
 	b.cfg.Telegram429MaxRetries = cfg.Telegram429MaxRetries
 	b.cfg.PolicyRateCapacity = cfg.PolicyRateCapacity
+	b.cfg.WebhookDedupeCapacity = cfg.WebhookDedupeCapacity
+	b.cfg.WebhookDedupeTTL = cfg.WebhookDedupeTTL
 	b.cfgMu.Unlock()
 	b.lifecycleMu.Unlock()
 	return nil
@@ -1088,6 +1188,9 @@ func (b *Bot) webhook(w http.ResponseWriter, r *http.Request) {
 func (b *Bot) metrics(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	cfg := b.config()
+	b.dedupeMu.Lock()
+	dedupeEntries := len(b.dedupe)
+	b.dedupeMu.Unlock()
 	spoolBytes, durable := int64(0), 0
 	if cfg.SpoolPath != "" {
 		durable = 1
@@ -1111,6 +1214,9 @@ func (b *Bot) metrics(w http.ResponseWriter, _ *http.Request) {
 	write("dead_letters_total", b.deadLetters.Load())
 	write("webhook_accepted_total", b.webhookAccepted.Load())
 	write("webhook_rejected_total", b.webhookRejected.Load())
+	fmt.Fprintf(w, "# TYPE llgo_webhook_dedupe_entries gauge\nllgo_webhook_dedupe_entries %d\n", dedupeEntries)
+	write("webhook_dedupe_evictions_total", b.dedupeEvictions.Load())
+	write("webhook_dedupe_capacity_rejections_total", b.dedupeCapacityRejections.Load())
 	write("polling_requests_total", b.pollingRequests.Load())
 	write("polling_errors_total", b.pollingErrors.Load())
 	write("telegram_requests_total", b.telegramRequests.Load())

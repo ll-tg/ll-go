@@ -55,6 +55,21 @@ non-empty text messages. The example entrypoint replies with `Hello from Go.`.
 Optional environment settings are documented in
 config.env.example.
 
+Webhook and polling ingress share a bounded, in-memory update-ID dedupe cache.
+`LLGO_WEBHOOK_DEDUPE_TTL` (default `10m`, maximum `365d`) controls how long a
+completed ID is retained; `LLGO_WEBHOOK_DEDUPE_CAPACITY` (default `100000`,
+maximum `1000000`) caps all active and retained IDs. Zero selects the default;
+negative or over-limit values reject configuration. Queued/handling IDs are
+never evicted. When the cap is full, webhook ingress returns `503` for a new
+ID, while polling stops before advancing its offset; the service does not evict
+an unexpired ID to make room. Expiration is lazy on ingress, and
+`llgo_webhook_dedupe_entries`, `llgo_webhook_dedupe_evictions_total`, and
+`llgo_webhook_dedupe_capacity_rejections_total` expose cache size, TTL expiry,
+and saturation. The cache is process-local and resets on restart, so it is not
+a durable exactly-once guarantee. Existing worker retries can repeat handler
+side effects if a handler reports an error after the effect occurred; handlers
+should make external effects idempotent where needed.
+
 The same launcher also auto-detects shortest-syntax DSL
 written directly in a single file named `main.go` or `bot.go`. For example, a `main.go`
 whose entire contents are `/start "Hello"` can be run with:

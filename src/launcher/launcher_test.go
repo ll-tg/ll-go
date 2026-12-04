@@ -28,6 +28,22 @@ func BuildBot() (*llgo.Bot, error) {
 	}
 }
 
+func TestTransformEntrypointInjectsTimeForWebhookDedupeTTL(t *testing.T) {
+	source := []byte(`package main
+func BuildBot() (*llgo.Bot, error) {
+	ttl, _ := time.ParseDuration(os.Getenv("LLGO_WEBHOOK_DEDUPE_TTL"))
+	return llgo.New(llgo.Config{Token: "token", WebhookDedupeTTL: ttl}, llgo.Router())
+}
+`)
+	transformed, err := transformEntrypoint("main.go", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(transformed), `"time"`) || !strings.Contains(string(transformed), "WebhookDedupeTTL") {
+		t.Fatalf("transformed entrypoint omitted time or dedupe TTL config:\n%s", transformed)
+	}
+}
+
 func TestTransformEntrypointPreservesThirdPartyImports(t *testing.T) {
 	source := []byte(`package main
 import (
