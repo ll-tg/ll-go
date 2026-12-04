@@ -16,6 +16,16 @@ ll-go main.go
 ll-go bot.go
 ```
 
+Go entrypoints may also declare ordinary imports, including third-party Go
+packages. The launcher preserves these declarations and only injects missing
+runtime convenience imports. Declare dependencies in the Go module that builds
+the entrypoint (for this repository, `go.mod`); add them through normal Go
+module workflows such as `go get example.com/package@version`, then run
+`go mod tidy`. The launcher runs `go run` in the entrypoint's directory and
+does not discover, download, or install arbitrary packages on its own. A file
+run as a `go run main.go` command still cannot rely on this launcher's generated
+startup code or import injection.
+
 The repository contains Go examples at [`../../src/launcher/main.go`](../../src/launcher/main.go), [`../../examples/bot/bot.go`](../../examples/bot/bot.go), and a no-boilerplate DSL sample at [`../../examples/shortest/bot.go`](../../examples/shortest/bot.go). The DSL sample is run as `ll-go examples/shortest/bot.go`; it has no imports, helper file, `.lz` sidecar, or user-written bot startup code. This launcher convention does not change ordinary Go library usage; applications that build their own `main` may continue to call `llgo.Run(ctx, bot)` directly.
 
 ## Direct DSL mode
@@ -36,7 +46,7 @@ Run this content saved directly as `main.go` (or, independently, `bot.go`) with 
 
 Against the shared `Shortest-Syntax.md` reference and its complete example, ll-go currently supports: direct `.go` DSL entrypoints; exact slash and `text` routes; the canonical Telegram event routes and `event:payload` filters; escaped/multiline quoted replies; positional API actions with generated schema checks; bare atoms, numbers, booleans and JSON values; message modifiers in arbitrary order; `/send` keyboard shorthand; poll and album shorthand; typed media sequences with `|`; callback/inline-query response forms; bounded context placeholders; and safe local uploads for supported single-media actions. The checked-in route-name catalog contains all 192 reference slash routes. The extension remains `.go`, and the launcher injects the runtime and starts the bot.
 
-This is an incomplete runtime port, not full parser/runtime parity. All embedded-language blocks are out of scope and rejected; custom Go logic belongs in the Go entrypoint/API, not DSL blocks. Runtime execution supports specialized common actions plus generated-schema generic API dispatch, but it is not the reference daemon's full Telegram API runtime. Telegram event decoding/context and payload extraction are bounded by the existing ll-go update model. Regex/glob or compound route predicates, reference daemon Lua-policy hooks, and reference deployment/daemon configuration are not provided. These gaps are reported rather than silently falling back to another repository or runtime.
+This is an incomplete runtime port, not full parser/runtime parity. All embedded-language blocks are out of scope and rejected; custom Go logic belongs in the Go entrypoint/API, not DSL blocks. Runtime execution supports specialized common actions plus generated-schema generic API dispatch, but it is not the reference daemon's full Telegram API runtime. Telegram event decoding/context and payload extraction are bounded by the existing ll-go update model. The Go API provides native exact, regex, glob, and composable predicates through `TextEquals`, `TextRegex`, `TextGlob`, `All`, `Any`, `Not`, and `When` (`route_predicates.go`); these are Go APIs, not DSL route syntax or a full reference policy engine. Reference-daemon Lua-policy behavior and reference deployment/daemon configuration are not provided. These gaps are reported rather than silently falling back to another repository or runtime.
 
 ## Routes and payload filters
 
@@ -108,4 +118,3 @@ Run native checks with `go test ./...`, `go vet ./...`, and `go build ./...`.
 The exported configuration includes `TelegramRequestsPerSecond` and `PolicyRateCapacity` in addition to the values shown in the sample environment file. `LLGO_METRICS_PATH` controls the metrics endpoint path; expose it only through the intended trusted network boundary. Polling uses a lease, and spool, checkpoint, and dead-letter paths must not overlap. Graceful reload keeps the active configuration until the replacement validates successfully.
 
 The authoritative runtime configuration is the combination of `configs/config.env.example`, launcher environment mapping, and the exported Go configuration type. When adding a deployment setting, update all three surfaces and add an integration test for its default and validation behavior.
-

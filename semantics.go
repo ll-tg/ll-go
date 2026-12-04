@@ -25,7 +25,7 @@ func ValidateMethodParams(method string, params map[string]any) error {
 		}
 		s, ok := v.(string)
 		if !ok {
-			return nil
+			return fmt.Errorf("Telegram %s %s must be a string", method, key)
 		}
 		n := utf8.RuneCountInString(s)
 		if n < min || n > max {
@@ -62,7 +62,7 @@ func ValidateMethodParams(method string, params map[string]any) error {
 		}
 		n, isList := listLen(v)
 		if !isList {
-			return nil
+			return fmt.Errorf("Telegram %s %s must be an array", method, key)
 		}
 		if n < min || n > max {
 			return fmt.Errorf("Telegram %s %s must contain %d..%d items", method, key, min, max)

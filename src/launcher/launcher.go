@@ -242,13 +242,29 @@ func injectImports(filename string, source []byte) ([]byte, error) {
 		return true
 	})
 
+	explicitImports := map[string]bool{}
+	for _, decl := range file.Imports {
+		path, err := strconv.Unquote(decl.Path.Value)
+		if err != nil {
+			return nil, fmt.Errorf("parse import in %s: %w", filename, err)
+		}
+		name := filepath.Base(path)
+		if decl.Name != nil {
+			if decl.Name.Name == "." || decl.Name.Name == "_" {
+				continue
+			}
+			name = decl.Name.Name
+		}
+		explicitImports[name] = true
+	}
+
 	imports := make([]injectedImport, 0, len(used))
 	for name, path := range supportedImports {
-		if used[name] {
+		if used[name] && !explicitImports[name] {
 			imports = append(imports, injectedImport{name: name, path: path})
 		}
 	}
-	if !used["llgo"] {
+	if !used["llgo"] && !explicitImports["llgo"] {
 		return nil, fmt.Errorf("entrypoint %s must use the injected llgo runtime API", filename)
 	}
 	sort.Slice(imports, func(i, j int) bool { return imports[i].name < imports[j].name })
@@ -259,15 +275,17 @@ func injectImports(filename string, source []byte) ([]byte, error) {
 	}
 	var b bytes.Buffer
 	b.Write(clean[:pkgEnd])
-	b.WriteString("\n\nimport (\n")
-	for _, imp := range imports {
-		if imp.name == filepath.Base(imp.path) || imp.name == "context" || imp.name == "fmt" || imp.name == "os" || imp.name == "strconv" {
-			fmt.Fprintf(&b, "\t%q\n", imp.path)
-		} else {
-			fmt.Fprintf(&b, "\t%s %q\n", imp.name, imp.path)
+	if len(imports) > 0 {
+		b.WriteString("\n\nimport (\n")
+		for _, imp := range imports {
+			if imp.name == filepath.Base(imp.path) || imp.name == "context" || imp.name == "fmt" || imp.name == "os" || imp.name == "strconv" {
+				fmt.Fprintf(&b, "\t%q\n", imp.path)
+			} else {
+				fmt.Fprintf(&b, "\t%s %q\n", imp.name, imp.path)
+			}
 		}
+		b.WriteString(")\n")
 	}
-	b.WriteString(")\n")
 	b.Write(clean[pkgEnd:])
 	return b.Bytes(), nil
 }

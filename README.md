@@ -17,9 +17,10 @@ go get github.com/ll-tg/ll-go@main
 ```
 ## Standalone entrypoints
 
-The repository includes two independently runnable Go entrypoints. Their user
-source is intentionally zero-import: `main.go` and `bot.go` contain no runtime
-framework import or module-loader statement. Each defines
+The repository includes two independently runnable Go entrypoints. The checked-in
+examples are zero-import: `main.go` and `bot.go` contain no runtime framework
+import or module-loader statement. User entrypoints may declare normal Go imports
+(including third-party packages) as needed. Each defines
 `BuildBot() (*llgo.Bot, error)`, which configures and returns a bot without
 starting it. The `ll-go` launcher creates a temporary build unit, injects the
 required imports and a generated `main`, compiles it, and starts the returned
@@ -30,6 +31,13 @@ startup code in a standalone entrypoint:
 ll-go main.go
 ll-go bot.go
 ```
+
+The launcher preserves user import declarations and injects only missing
+runtime convenience imports. Third-party libraries must be declared in the
+entrypoint's Go module and resolved with ordinary Go module tooling (for
+example, `go get example.com/package@version` followed by `go mod tidy`). The
+launcher does not auto-install arbitrary packages. Library applications use
+the same `go.mod`/`import` mechanisms directly.
 
 From this repository, the equivalent commands are:
 
