@@ -62,3 +62,55 @@ func TestSchedulerStopWaitsForActiveCallback(t *testing.T) {
 		t.Fatal("Stop returned before active callback completed")
 	}
 }
+
+func TestBotServeStartsAndStopsScheduler(t *testing.T) {
+	bot, err := New(Config{
+		Token: "test-token", Mode: "webhook", Listen: "127.0.0.1:0",
+		Workers: 1, SpoolPath: "", DeadLetterPath: "",
+	}, func(context.Context, Update, *Bot) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	if !bot.Scheduler().Add(ScheduledTask{Every: time.Millisecond, Run: func(ctx context.Context) error {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-ctx.Done()
+		close(finished)
+		return nil
+	}}) {
+		t.Fatal("scheduler rejected a valid pre-start task")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- bot.Serve(ctx) }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("Bot.Serve did not start its scheduled callback")
+	}
+	if bot.Scheduler().Add(ScheduledTask{Every: time.Second, Run: func(context.Context) error { return nil }}) {
+		cancel()
+		t.Fatal("scheduler accepted a task after Bot.Serve started")
+	}
+	cancel()
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("Bot.Serve() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Bot.Serve did not finish after cancellation")
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Bot.Serve returned before its scheduled callback finished")
+	}
+}

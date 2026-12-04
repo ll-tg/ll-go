@@ -23,13 +23,17 @@ type Scheduler struct {
 }
 
 // Add registers a task when its interval and callback are valid.
-func (s *Scheduler) Add(task ScheduledTask) {
+func (s *Scheduler) Add(task ScheduledTask) bool {
 	if s == nil || task.Every <= 0 || task.Run == nil {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.started {
+		return false
+	}
 	s.tasks = append(s.tasks, task)
+	return true
 }
 
 // Start starts all registered tasks. Calling Start more than once while
