@@ -398,3 +398,46 @@ func TestLegacyTelegramMethodAliasesCanonicalize(t *testing.T) {
 		t.Fatalf("getChatMembersCount canonicalized to %q", got)
 	}
 }
+
+func TestSchemaAwareShortestPositionsAcceptGenericArraysAndRejectFractionalIntegers(t *testing.T) {
+	doc := &schema.Document{Version: "Bot API 99.0", Methods: []schema.Method{
+		{Name: "sendChatAction", Parameters: []schema.Parameter{
+			{Name: "business_connection_id", Type: "String"},
+			{Name: "chat_id", Type: "Integer", Required: true},
+			{Name: "message_thread_id", Type: "Integer"},
+			{Name: "action", Type: "String", Required: true},
+		}},
+		{Name: "setThings", Parameters: []schema.Parameter{{Name: "items", Type: "Array of CustomThing", Required: true}}},
+		{Name: "setNumber", Parameters: []schema.Parameter{{Name: "number", Type: "Integer", Required: true}}},
+	}}
+
+	program, err := ParseShortestSyntaxWithSchema("/chat-action null 4 typing", doc)
+	if err != nil {
+		t.Fatalf("chat_id-inferred action with optional positional fields was rejected: %v", err)
+	}
+	params, err := genericShortestParamsForRoute("sendChatAction", program.Routes[0].Args, 42, Update{}, program.Routes[0])
+	if err != nil {
+		t.Fatalf("chat-action positional values did not map to runtime fields: %v", err)
+	}
+	if params["chat_id"] != int64(42) || params["message_thread_id"] != float64(4) || params["action"] != "typing" {
+		t.Fatalf("chat-action runtime parameters = %#v", params)
+	}
+	if _, err := ParseShortestSyntaxWithSchema(`/set-things [{"id":1}]`, doc); err != nil {
+		t.Fatalf("array of an arbitrary schema object type was rejected: %v", err)
+	}
+	if _, err := ParseShortestSyntaxWithSchema(`/set-things [1]`, doc); err == nil {
+		t.Fatal("invalid array element accepted for an object-array schema parameter")
+	}
+	if _, err := ParseShortestSyntaxWithSchema(`/set-things "not-an-array"`, doc); err == nil {
+		t.Fatal("scalar accepted for an Array schema parameter")
+	}
+	if _, err := ParseShortestSyntaxWithSchema("/set-number 2", doc); err != nil {
+		t.Fatalf("integral numeric literal rejected for Integer parameter: %v", err)
+	}
+	if _, err := ParseShortestSyntaxWithSchema("/set-number 2.5", doc); err == nil {
+		t.Fatal("fractional numeric literal accepted for Integer parameter")
+	}
+	if _, err := ParseShortestSyntaxWithSchema("/set-number null", doc); err == nil {
+		t.Fatal("null accepted for a required Integer parameter")
+	}
+}

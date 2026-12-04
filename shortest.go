@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/ll-tg/ll-go/lib/schema"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -169,7 +170,26 @@ func camelToKebab(s string) string {
 
 func shortestSchemaTypeAccepts(typeName string, value any) bool {
 	for _, part := range strings.Split(typeName, " | ") {
-		switch strings.TrimSpace(part) {
+		part = strings.TrimSpace(part)
+		if strings.HasPrefix(part, "Array of ") {
+			items, ok := value.([]any)
+			if !ok {
+				continue
+			}
+			itemType := strings.TrimSpace(strings.TrimPrefix(part, "Array of "))
+			valid := true
+			for _, item := range items {
+				if !shortestSchemaTypeAccepts(itemType, item) {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				return true
+			}
+			continue
+		}
+		switch part {
 		case "", "Any":
 			return true
 		case "String":
@@ -178,8 +198,12 @@ func shortestSchemaTypeAccepts(typeName string, value any) bool {
 			}
 		case "Integer":
 			switch value.(type) {
-			case float64, int, int64:
+			case int, int64:
 				return true
+			case float64:
+				if n, ok := value.(float64); ok && !math.IsInf(n, 0) && !math.IsNaN(n) && math.Trunc(n) == n {
+					return true
+				}
 			}
 		case "Float":
 			switch value.(type) {
@@ -190,13 +214,9 @@ func shortestSchemaTypeAccepts(typeName string, value any) bool {
 			if _, ok := value.(bool); ok {
 				return true
 			}
-		case "Array of String", "Array of Integer", "Array of InputMedia", "Array of LabeledPrice":
-			if _, ok := value.([]any); ok {
-				return true
-			}
 		default:
 			switch value.(type) {
-			case map[string]any, string:
+			case map[string]any:
 				return true
 			}
 		}
@@ -252,21 +272,42 @@ func parseShortestSyntax(source string, doc *schema.Document) (*ShortestProgram,
 				continue
 			}
 			route.SchemaParameters = make([]string, len(method.Parameters))
+			positionalParameters := method.Parameters
+			if len(positionalParameters) > 1 {
+				for _, parameter := range positionalParameters {
+					if parameter.Name == "chat_id" {
+						filtered := make([]schema.Parameter, 0, len(positionalParameters)-1)
+						for _, candidate := range positionalParameters {
+							if candidate.Name != "chat_id" {
+								filtered = append(filtered, candidate)
+							}
+						}
+						positionalParameters = filtered
+						break
+					}
+				}
+			}
 			requiredIndex := -1
 			for j, p := range method.Parameters {
 				route.SchemaParameters[j] = p.Name
-				if j < len(route.Args) && route.Args[j] != nil && !shortestSchemaTypeAccepts(p.Type, route.Args[j]) {
-					diagnostics = append(diagnostics, fmt.Sprintf("line %d: %s parameter %q expects %s", line, route.Pattern, p.Name, p.Type))
+			}
+			for j, p := range positionalParameters {
+				if j < len(route.Args) {
+					if route.Args[j] == nil && p.Required {
+						diagnostics = append(diagnostics, fmt.Sprintf("line %d: %s required parameter %q cannot be null", line, route.Pattern, p.Name))
+					} else if route.Args[j] != nil && !shortestSchemaTypeAccepts(p.Type, route.Args[j]) {
+						diagnostics = append(diagnostics, fmt.Sprintf("line %d: %s parameter %q expects %s", line, route.Pattern, p.Name, p.Type))
+					}
 				}
 				if p.Required {
 					route.SchemaRequired = append(route.SchemaRequired, p.Name)
-					if p.Name != "chat_id" && j > requiredIndex {
+					if j > requiredIndex {
 						requiredIndex = j
 					}
 				}
 			}
-			if len(route.Args) > len(route.SchemaParameters) {
-				diagnostics = append(diagnostics, fmt.Sprintf("line %d: %s accepts at most %d positional value(s), got %d", line, route.Pattern, len(route.SchemaParameters), len(route.Args)))
+			if len(route.Args) > len(positionalParameters) {
+				diagnostics = append(diagnostics, fmt.Sprintf("line %d: %s accepts at most %d positional value(s), got %d", line, route.Pattern, len(positionalParameters), len(route.Args)))
 			}
 			if len(route.Args) <= requiredIndex {
 				diagnostics = append(diagnostics, fmt.Sprintf("line %d: %s requires at least %d positional value(s)", line, route.Pattern, requiredIndex+1))
@@ -726,6 +767,7 @@ func shortestRequiredArgs(method string) int {
 	if !ok {
 		return 0
 	}
+	fields = shortestPositionalFields(fields)
 	last := -1
 	for _, required := range shortestGeneratedRequired[method] {
 		for i, field := range fields {
@@ -748,7 +790,25 @@ func shortestParameterCount(method string) int {
 	if !ok {
 		return -1
 	}
-	return len(fields)
+	return len(shortestPositionalFields(fields))
+}
+
+func shortestPositionalFields(fields []string) []string {
+	if len(fields) <= 1 {
+		return fields
+	}
+	for _, field := range fields {
+		if field == "chat_id" {
+			positional := make([]string, 0, len(fields)-1)
+			for _, candidate := range fields {
+				if candidate != "chat_id" {
+					positional = append(positional, candidate)
+				}
+			}
+			return positional
+		}
+	}
+	return fields
 }
 
 func isShortestMediaMethod(method string) bool {
@@ -1768,21 +1828,7 @@ func genericShortestParamsForRoute(method string, args []any, chat int64, u Upda
 	if !ok {
 		return nil, fmt.Errorf("route resolves to %s but no checked-in positional schema is available", method)
 	}
-	positionalFields := fields
-	if len(fields) > 1 {
-		for _, field := range fields {
-			if field != "chat_id" {
-				filtered := make([]string, 0, len(fields)-1)
-				for _, candidate := range fields {
-					if candidate != "chat_id" {
-						filtered = append(filtered, candidate)
-					}
-				}
-				positionalFields = filtered
-				break
-			}
-		}
-	}
+	positionalFields := shortestPositionalFields(fields)
 	if len(args) > len(positionalFields) {
 		return nil, fmt.Errorf("%s accepts at most %d positional values, got %d", method, len(positionalFields), len(args))
 	}
